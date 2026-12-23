@@ -120,5 +120,24 @@ class ReportHeadingTest(unittest.TestCase):
                 self.assertFalse(claims.has_report_heading(text))
 
 
+class ClaimLimitTest(unittest.TestCase):
+    def collapsed(self, count):
+        return " ".join(["status: PASS"] * count)
+
+    def test_claim_limit_boundary(self):
+        exact = claims.scan_header(self.collapsed(claims.MAX_CLAIMS_PER_ARTIFACT))
+        self.assertEqual(len(exact), claims.MAX_CLAIMS_PER_ARTIFACT)
+        with self.assertRaises(claims.ClaimsError) as caught:
+            claims.scan_header(self.collapsed(claims.MAX_CLAIMS_PER_ARTIFACT + 1))
+        self.assertEqual(caught.exception.code, "too-many-claims")
+
+    def test_repeated_labels_do_not_grow_without_bound(self):
+        text = ("status: PASS " * 20000).strip()
+        self.assertGreater(len(text), 100000)
+        with self.assertRaises(claims.ClaimsError) as caught:
+            claims.scan_header(text)
+        self.assertEqual(caught.exception.code, "too-many-claims")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,9 @@ python3 -m apskills ingest \
 
 The command prints one JSON document. It reads only the named commit, so
 uncommitted files are not included. It never writes to the archive or uses the
-network. `--commit` must be a full commit ID.
+network. `--commit` must be a full commit ID. `--repo` must be an ordinary
+standalone worktree checkout: linked worktrees, alternate object stores, and
+local config includes are refused.
 
 [Evidence format](docs/evidence-format.md) describes the output, the findings,
 and the limits.

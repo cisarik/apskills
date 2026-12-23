@@ -16,6 +16,7 @@ from .support import (
     report,
     run_cli,
     run_ingest,
+    run_ingest_timeout,
     snapshot,
 )
 
@@ -397,6 +398,78 @@ class CommandTest(RepositoryTestCase):
         commit = self.repo.commit(PAIR)
         result = run_ingest(self.repo.path, commit, PATH=os.devnull)
         self.assert_refused(result, 3, "git-unavailable")
+
+    def test_include_fifo_cli_refuses_without_opening(self):
+        commit = self.repo.commit(PAIR)
+        fifo = self.temporary / "cli-include.fifo"
+        os.mkfifo(fifo)
+        config = self.repo.path / ".git" / "config"
+        config.write_text(config.read_text() + f"\n[include]\n\tpath = {fifo}\n")
+        result = run_ingest_timeout(self.repo.path, commit, 3)
+        self.assert_refused(result, 3, "config-include")
+
+
+class BoundTest(RepositoryTestCase):
+    def collapsed_report(self, extra_status):
+        heading, fields = report().split("\n\n", 1)
+        extra = " ".join(["status: PASS"] * extra_status)
+        return heading + "\n\n" + fields + extra + "\n"
+
+    def test_artifact_claim_limit(self):
+        # A standard report already contributes 8 claims.
+        allowed = self.collapsed_report(120)
+        commit = self.repo.commit({**PAIR, "01_report_00.md": allowed})
+        self.assertEqual(run_ingest(self.repo.path, commit).returncode, 0)
+        refused = self.collapsed_report(121)
+        commit = self.repo.commit({**PAIR, "01_report_00.md": refused})
+        self.assert_refused(run_ingest(self.repo.path, commit), 3, "too-many-claims")
+
+    def test_repeated_label_amplification_is_refused(self):
+        body = ("status: PASS " * 40000).strip()
+        self.assertLessEqual(len(body.encode()), 1024 * 1024)
+        commit = self.repo.commit({**PAIR, "01_report_00.md": report() + body})
+        result = run_ingest(self.repo.path, commit)
+        self.assert_refused(result, 3, "too-many-claims")
+        self.assertLess(len(result.stderr), 200)
+
+    def test_whole_claim_limit(self):
+        files = {}
+        for index in range(2):
+            session = f"{index + 1:02d}"
+            files[f"{session}_planning_00.md"] = prompt(session=session)
+            files[f"{session}_report_00.md"] = self.collapsed_report(20)
+        commit = self.repo.commit(files)
+        whole = layout.parse_whole(WHOLE)
+        with mock.patch.object(evidence, "MAX_CLAIMS_PER_WHOLE", 10):
+            with self.assertRaises(SourceError) as caught:
+                evidence.ingest(str(self.repo.path), commit, whole)
+        self.assertEqual(caught.exception.code, "too-many-claims")
+        with mock.patch.object(evidence, "MAX_CLAIMS_PER_WHOLE", 10_000):
+            evidence.ingest(str(self.repo.path), commit, whole)
+
+    def test_findings_limit(self):
+        commit = self.repo.commit({**PAIR, "01_report_00.md": report(status=None)})
+        whole = layout.parse_whole(WHOLE)
+        with mock.patch.object(evidence, "MAX_FINDINGS", 0):
+            with self.assertRaises(SourceError) as caught:
+                evidence.ingest(str(self.repo.path), commit, whole)
+        self.assertEqual(caught.exception.code, "too-many-findings")
+        document = evidence.ingest(str(self.repo.path), commit, whole)
+        self.assertGreaterEqual(len(document["findings"]), 1)
+
+    def test_output_limit(self):
+        commit = self.repo.commit(PAIR)
+        whole = layout.parse_whole(WHOLE)
+        document = evidence.ingest(str(self.repo.path), commit, whole)
+        output = evidence.render(document)
+        with mock.patch.object(evidence, "MAX_OUTPUT_BYTES", len(output)):
+            self.assertEqual(evidence.render(document), output)
+        with mock.patch.object(evidence, "MAX_OUTPUT_BYTES", len(output) - 1):
+            with self.assertRaises(SourceError) as caught:
+                evidence.render(document)
+        self.assertEqual(caught.exception.code, "output-too-large")
+        result = run_ingest(self.repo.path, commit)
+        self.assertEqual(result.returncode, 0)
 
 
 if __name__ == "__main__":

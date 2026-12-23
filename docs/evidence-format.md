@@ -64,7 +64,9 @@ Unsupported files and links are listed but never read.
 The scan covers at most 80 lines and stops at the first Markdown heading after
 line 1. It skips fenced blocks. A line counts only when it begins with a known
 label, so fields inside lists, tables, or bold labels are not extracted. On a
-collapsed line, an unknown label stays part of the value before it.
+collapsed line, an unknown label stays part of the value before it. One
+artifact may yield at most 128 claims, and one whole at most 4,096 claims.
+Exceeding either bound fails the command; claims are not truncated.
 
 ### `exchanges`
 
@@ -142,7 +144,12 @@ wrong with the work they record.
 | one file | 1 MiB | `file-too-large` finding |
 | all files read | 16 MiB | the command fails |
 | entries in a whole | 512 | the command fails |
+| claims in one artifact | 128 | the command fails |
+| claims in one whole | 4,096 | the command fails |
+| findings in one whole | 8,192 | the command fails |
+| canonical JSON | 16 MiB, including the final newline | the command fails |
 | one Git command | 60 seconds | the command fails |
+| local Git config | 1 MiB | the command fails |
 
 | Exit code | Meaning |
 |---|---|
@@ -151,11 +158,32 @@ wrong with the work they record.
 | `3` | the source was refused, unavailable, or over a limit |
 
 On failure, standard output is empty and standard error has a short reason
-without archive content.
+without archive content. Limit failures use the codes `too-many-entries`,
+`whole-too-large`, `too-many-claims`, `too-many-findings`, `output-too-large`,
+`git-timeout`, `git-output-too-large`, and `git-config-too-large`.
 
-`--repo` must be the root of a repository with a worktree. Git runs with network
-transports, lazy fetching, prompts, optional locks, replacement refs, grafts, and
-system and user configuration disabled.
+`--repo` must be the root of an ordinary standalone worktree repository. The
+`.git` path must be a real directory, not a file or symbolic link. Linked
+worktrees, shared or reference clones, `commondir` redirection, a relocated
+object store, `objects/info/alternates`, `http-alternates`, grafts, and
+symbolic links in Git metadata are refused. Local `include.*` and
+`includeIf.*` directives are refused. `core.worktree` and
+`extensions.worktreeConfig` are refused. These checks inspect only contained
+metadata and do not open include targets or alternate object stores.
+
+The selected source is assumed to stay stable for one read. Detected metadata
+changes fail closed. This is not atomic protection against a concurrent
+hostile rewrite.
+
+Git runs with an isolated environment and with network transports, lazy
+fetching, prompts, optional locks, replacement refs, grafts, and system and
+user configuration disabled. Ambient Git path, object, alternate, and config
+overrides are not inherited.
+
+The selected commit, its root tree, and every tree on the path to the whole,
+including the whole itself and nested trees below it, are read as raw Git
+objects and accepted only when the content-addressed hash matches. Blob
+content is checked the same way.
 
 ## Versioning
 

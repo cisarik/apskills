@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -129,6 +130,33 @@ class Repository:
         path.chmod(0o644)
         path.unlink()
 
+    def loose_path(self, oid):
+        return self.path / ".git" / "objects" / oid[:2] / oid[2:]
+
+    def overwrite_loose(self, oid, kind, body):
+        """Replace a loose object with different bytes under the same ID."""
+        raw = f"{kind} {len(body)}\0".encode() + body
+        path = self.loose_path(oid)
+        path.chmod(0o644)
+        path.write_bytes(zlib.compress(raw))
+
+    def read_raw(self, kind, oid):
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.path),
+            "LC_ALL": "C",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        result = subprocess.run(
+            ["git", "cat-file", kind, oid],
+            cwd=self.path,
+            env=env,
+            capture_output=True,
+            check=True,
+        )
+        return result.stdout
+
 
 def snapshot(root):
     """Record the type, mode, modification time and content of every path."""
@@ -155,6 +183,28 @@ def run_cli(*arguments, **env):
 def run_ingest(repo, commit, whole=WHOLE, **env):
     return run_cli(
         "ingest", "--repo", repo, "--commit", commit, "--whole", whole, **env
+    )
+
+
+def run_ingest_timeout(repo, commit, timeout, whole=WHOLE):
+    return subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "apskills",
+            "ingest",
+            "--repo",
+            str(repo),
+            "--commit",
+            commit,
+            "--whole",
+            whole,
+        ],
+        cwd=PROJECT_ROOT,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=timeout,
     )
 
 

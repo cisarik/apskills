@@ -9,6 +9,15 @@ from dataclasses import dataclass
 REPORT_HEADING = "### Report for ORCHESTRATOR_CHAT"
 MAX_HEADER_LINES = 80
 MAX_CLAIM_CHARACTERS = 512
+MAX_CLAIMS_PER_ARTIFACT = 128
+
+
+class ClaimsError(Exception):
+    """Claim extraction exceeded a documented bound."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
 LABELS = {
     "Logical whole identity": "logical_whole_identity",
@@ -103,6 +112,8 @@ def scan_header(text):
         form = "collapsed" if len(labels) > 1 else "line"
         ends = [label.start() for label in labels[1:]] + [len(line)]
         for label, end in zip(labels, ends):
+            if len(claims) >= MAX_CLAIMS_PER_ARTIFACT:
+                raise ClaimsError("too-many-claims")
             value = line[label.end():end].strip()
             claims.append(_claim(label[1], value, number, form))
     return claims

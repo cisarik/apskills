@@ -11,6 +11,9 @@ SCHEMA = "apskills.meta-evidence"
 SCHEMA_VERSION = 1
 MAX_FILE_BYTES = 1024 * 1024
 MAX_WHOLE_BYTES = 16 * 1024 * 1024
+MAX_CLAIMS_PER_WHOLE = 4096
+MAX_FINDINGS = 8192
+MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 
 VIOLATION = "violation"
 UNKNOWN = "unknown"
@@ -83,6 +86,8 @@ class _Findings:
         self._items = []
 
     def add(self, code, path=None, line=None, exchange=None, **details):
+        if len(self._items) >= MAX_FINDINGS:
+            raise SourceError("too-many-findings")
         self._items.append(
             {
                 "code": code,
@@ -119,6 +124,7 @@ def ingest(repo, commit, whole):
     artifacts = []
     exchanges = {}
     decoded_bytes = 0
+    claim_count = 0
     for entry in entries:
         path, name = _classify(entry, findings)
         coordinates = name.session and (name.session, name.exchange)
@@ -143,6 +149,9 @@ def ingest(repo, commit, whole):
                         heading, claims = _read_header(
                             text, name, path, whole, findings
                         )
+                        claim_count += len(claims)
+                        if claim_count > MAX_CLAIMS_PER_WHOLE:
+                            raise SourceError("too-many-claims", whole.path)
         artifacts.append(
             Artifact(
                 path=path,
@@ -197,7 +206,10 @@ def ingest(repo, commit, whole):
 def render(document):
     """Render the canonical bytes of an evidence document."""
     text = json.dumps(document, sort_keys=True, ensure_ascii=True, indent=2)
-    return text.encode("ascii") + b"\n"
+    output = text.encode("ascii") + b"\n"
+    if len(output) > MAX_OUTPUT_BYTES:
+        raise SourceError("output-too-large")
+    return output
 
 
 def _classify(entry, findings):
@@ -236,7 +248,10 @@ def _expected_coordinates(name, whole):
 
 def _read_header(text, name, path, whole, findings):
     where = {"path": path, "exchange": (name.session, name.exchange)}
-    claims = claim_text.scan_header(text)
+    try:
+        claims = claim_text.scan_header(text)
+    except claim_text.ClaimsError as error:
+        raise SourceError(error.code, path) from None
 
     heading = None
     if name.role == layout.REPORT:

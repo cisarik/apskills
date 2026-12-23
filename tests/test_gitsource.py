@@ -1,4 +1,5 @@
 import os
+import time
 import unittest
 from unittest import mock
 
@@ -11,6 +12,7 @@ from .support import (
     WHOLE,
     Repository,
     RepositoryTestCase,
+    run_ingest,
     snapshot,
 )
 
@@ -38,7 +40,7 @@ class SourceSelectionTest(RepositoryTestCase):
         other = self.temporary / "other"
         other.mkdir()
         self.repo.git("config", "core.worktree", str(other))
-        self.refuse("not-a-repository-root", self.repo.path, commit)
+        self.refuse("unsupported-git-layout", self.repo.path, commit)
 
     def test_ambient_git_environment_is_ignored(self):
         commit = self.repo.commit({"00_notes.md": "x"})
@@ -225,6 +227,227 @@ class AdditionsTest(RepositoryTestCase):
         marker.unlink()
         self.assertEqual(self.additions(signed), {b"00_notes.md": [signed]})
         self.assertFalse(marker.exists())
+
+
+class ContainmentTest(RepositoryTestCase):
+    def donor(self):
+        other = Repository(self.temporary / "donor")
+        commit = other.commit({"00_notes.md": "CANARY-FROM-DONOR"})
+        return other, commit
+
+    def refuse_before_git(self, repo, commit, code):
+        with mock.patch.object(
+            GitSource, "_execute", side_effect=AssertionError("git ran")
+        ):
+            with self.assertRaises(SourceError) as caught:
+                GitSource(str(repo), commit)
+        self.assertEqual(caught.exception.code, code)
+
+    def test_gitdir_file_is_refused_before_git(self):
+        donor, commit = self.donor()
+        victim = self.repo.path
+        self.repo.commit({"00_notes.md": "local"})
+        git_dir = victim / ".git"
+        git_dir.rename(victim / ".git.real")
+        (victim / ".git").write_text(f"gitdir: {donor.path / '.git'}\n")
+        self.refuse_before_git(victim, commit, "unsupported-git-layout")
+
+    def test_gitdir_symlink_is_refused_before_git(self):
+        donor, commit = self.donor()
+        victim = self.repo.path
+        self.repo.commit({"00_notes.md": "local"})
+        git_dir = victim / ".git"
+        git_dir.rename(victim / ".git.real")
+        (victim / ".git").symlink_to(donor.path / ".git")
+        self.refuse_before_git(victim, commit, "unsupported-git-layout")
+
+    def test_commondir_redirection_is_refused_before_git(self):
+        donor, commit = self.donor()
+        self.repo.commit({"00_notes.md": "local"})
+        (self.repo.path / ".git" / "commondir").write_text(str(donor.path / ".git"))
+        self.refuse_before_git(self.repo.path, commit, "unsupported-git-layout")
+
+    def test_symlinked_object_store_is_refused_before_git(self):
+        donor, commit = self.donor()
+        self.repo.commit({"00_notes.md": "local"})
+        objects = self.repo.path / ".git" / "objects"
+        objects.rename(self.repo.path / ".git" / "objects.real")
+        objects.symlink_to(donor.path / ".git" / "objects")
+        self.refuse_before_git(self.repo.path, commit, "git-metadata-symlink")
+
+    def test_alternates_declaration_is_refused_without_opening_target(self):
+        donor, commit = self.donor()
+        self.repo.commit({"00_notes.md": "local"})
+        info = self.repo.path / ".git" / "objects" / "info"
+        info.mkdir(exist_ok=True)
+        missing = self.temporary / "absent-alternate-objects"
+        (info / "alternates").write_text(str(missing) + "\n")
+        self.assertFalse(missing.exists())
+        self.refuse_before_git(self.repo.path, commit, "git-alternates")
+        self.assertFalse(missing.exists())
+
+    def test_http_alternates_are_refused_before_git(self):
+        commit = self.repo.commit({"00_notes.md": "local"})
+        info = self.repo.path / ".git" / "objects" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "http-alternates").write_text("https://example.invalid/objects\n")
+        self.refuse_before_git(self.repo.path, commit, "git-alternates")
+
+    def test_alternate_only_blob_is_refused(self):
+        donor, commit = self.donor()
+        blob = donor.blob("CANARY-FROM-DONOR")
+        self.repo.commit({"00_notes.md": "placeholder"})
+        victim_blob = self.repo.blob("placeholder")
+        if self.repo.loose_path(victim_blob).exists():
+            self.repo.remove_object(victim_blob)
+        info = self.repo.path / ".git" / "objects" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "alternates").write_text(str(donor.path / ".git" / "objects") + "\n")
+        self.assertTrue(donor.loose_path(blob).exists())
+        self.refuse_before_git(self.repo.path, commit, "git-alternates")
+        result = run_ingest(self.repo.path, commit)
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(result.stdout, b"")
+        self.assertTrue(result.stderr.startswith(b"apskills: git-alternates"))
+
+    def test_grafts_are_refused_before_git(self):
+        commit = self.repo.commit({"00_notes.md": "local"})
+        info = self.repo.path / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "grafts").write_text(commit + "\n")
+        self.refuse_before_git(self.repo.path, commit, "git-grafts")
+
+    def test_symlinked_config_is_refused_before_git(self):
+        donor, _commit = self.donor()
+        commit = self.repo.commit({"00_notes.md": "local"})
+        config = self.repo.path / ".git" / "config"
+        config.unlink()
+        config.symlink_to(donor.path / ".git" / "config")
+        self.refuse_before_git(self.repo.path, commit, "git-metadata-symlink")
+
+    def test_ordinary_standalone_repository_still_opens(self):
+        commit = self.repo.commit({"00_notes.md": "x"})
+        source = GitSource(str(self.repo.path), commit)
+        self.assertEqual(source.commit, commit)
+        (entry,) = source.entries(source.tree_at(WHOLE))
+        self.assertEqual(source.read_blob(entry), b"x")
+
+
+class IncludeConfigTest(RepositoryTestCase):
+    def append_config(self, text):
+        path = self.repo.path / ".git" / "config"
+        path.write_text(path.read_text() + text)
+
+    def refuse_include(self, commit):
+        with mock.patch.object(
+            GitSource, "_execute", side_effect=AssertionError("git ran")
+        ):
+            with self.assertRaises(SourceError) as caught:
+                GitSource(str(self.repo.path), commit)
+        self.assertEqual(caught.exception.code, "config-include")
+
+    def test_include_path_does_not_open_external_config(self):
+        commit = self.repo.commit({"00_notes.md": "x"})
+        external = self.temporary / "external.cfg"
+        marker = self.temporary / "opened"
+        external.write_text(f"[core]\n\tfsmonitor = touch '{marker}'\n")
+        self.append_config(f"\n[include]\n\tpath = {external}\n")
+        self.refuse_include(commit)
+        self.assertFalse(marker.exists())
+
+    def test_include_forms_are_refused(self):
+        commit = self.repo.commit({"00_notes.md": "x"})
+        cases = (
+            "\n[INCLUDE]\n\tpath = missing.cfg\n",
+            "\n[ include ]\n\tpath = missing.cfg\n",
+            '\n[includeIf "gitdir:foo"]\n\tpath = missing.cfg\n',
+            "\n[includeIf \"onbranch:main\"]\n\tpath = \"missing.cfg\"\n",
+        )
+        original = (self.repo.path / ".git" / "config").read_text()
+        for text in cases:
+            with self.subTest(text=text):
+                (self.repo.path / ".git" / "config").write_text(original + text)
+                self.refuse_include(commit)
+
+    def test_malformed_and_missing_include_targets_are_not_opened(self):
+        commit = self.repo.commit({"00_notes.md": "x"})
+        malformed = self.temporary / "malformed.cfg"
+        malformed.write_text("[[[not a config")
+        original = (self.repo.path / ".git" / "config").read_text()
+        (self.repo.path / ".git" / "config").write_text(
+            original + f"\n[include]\n\tpath = {malformed}\n"
+        )
+        self.refuse_include(commit)
+        missing = self.temporary / "no-such.cfg"
+        (self.repo.path / ".git" / "config").write_text(
+            original + f"\n[include]\n\tpath = {missing}\n"
+        )
+        self.assertFalse(missing.exists())
+        self.refuse_include(commit)
+        self.assertFalse(missing.exists())
+
+    def test_include_fifo_is_not_opened(self):
+        commit = self.repo.commit({"00_notes.md": "x"})
+        fifo = self.temporary / "include.fifo"
+        os.mkfifo(fifo)
+        self.append_config(f"\n[include]\n\tpath = {fifo}\n")
+        started = time.monotonic()
+        with self.assertRaises(SourceError) as caught:
+            GitSource(str(self.repo.path), commit)
+        elapsed = time.monotonic() - started
+        self.assertEqual(caught.exception.code, "config-include")
+        self.assertLess(elapsed, 2)
+
+    def test_ordinary_local_config_is_accepted(self):
+        commit = self.repo.commit({"00_notes.md": "x"})
+        self.repo.git("config", "core.bare", "false")
+        self.assertEqual(GitSource(str(self.repo.path), commit).commit, commit)
+
+
+class TreeIntegrityTest(RepositoryTestCase):
+    def tamper(self, oid, donor_tree):
+        body = self.repo.read_raw("tree", donor_tree)
+        self.repo.overwrite_loose(oid, "tree", body)
+
+    def test_tampered_intermediate_trees_are_refused(self):
+        first = self.repo.commit({"00_notes.md": "original", "01_report_00.md": "status: PASS\n"})
+        second = self.repo.commit({"00_notes.md": "changed-outcome"})
+        source = GitSource(str(self.repo.path), first)
+        original = source.tree_at(WHOLE)
+        levels = {
+            "projects": self.repo.git("rev-parse", f"{first}:projects"),
+            "projects/demo": self.repo.git("rev-parse", f"{first}:projects/demo"),
+            "projects/demo/00": self.repo.git("rev-parse", f"{first}:projects/demo/00"),
+            WHOLE: original,
+        }
+        donor = {
+            "projects": self.repo.git("rev-parse", f"{second}:projects"),
+            "projects/demo": self.repo.git("rev-parse", f"{second}:projects/demo"),
+            "projects/demo/00": self.repo.git("rev-parse", f"{second}:projects/demo/00"),
+            WHOLE: self.repo.git("rev-parse", f"{second}:{WHOLE}"),
+        }
+        for path, oid in levels.items():
+            with self.subTest(path=path):
+                snapshot_bytes = self.repo.loose_path(oid).read_bytes()
+                self.tamper(oid, donor[path])
+                with self.assertRaises(SourceError) as caught:
+                    GitSource(str(self.repo.path), first).tree_at(WHOLE)
+                self.assertEqual(caught.exception.code, "object-id-mismatch")
+                result = run_ingest(self.repo.path, first)
+                self.assertEqual((result.returncode, result.stdout), (3, b""))
+                self.assertTrue(result.stderr.startswith(b"apskills: object-id-mismatch"))
+                self.repo.loose_path(oid).write_bytes(snapshot_bytes)
+
+    def test_correct_nested_lookup(self):
+        commit = self.repo.commit({"nested/file.md": "z", "00_notes.md": "x"})
+        source = GitSource(str(self.repo.path), commit)
+        tree = source.tree_at(WHOLE)
+        entries = source.entries(tree)
+        self.assertEqual(
+            [entry.path for entry in entries],
+            [b"00_notes.md", b"nested/file.md"],
+        )
+        self.assertEqual(source.read_blob(entries[1]), b"z")
 
 
 if __name__ == "__main__":
